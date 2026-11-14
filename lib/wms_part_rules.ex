@@ -35,6 +35,47 @@ defmodule WMS.PartRules do
     end)
   end
 
+  def get_part(part_id) do
+    id =
+      part_id
+      |> clean()
+      |> String.to_charlist()
+
+    case :kvs.get(~c"/wms/parts", id) do
+      {:ok, part} ->
+        {:ok, part}
+
+      {:error, :not_found} ->
+        {:error, "Помилка: деталь не знайдена"}
+
+      {:error, reason} ->
+        {:error, "Помилка: не вдалося отримати деталь (#{inspect(reason)})"}
+    end
+  end
+
+  def validate_reservable(part) do
+    status =
+      part
+      |> EXO.wms_part(:part_status)
+      |> normalize()
+
+    installed_in_weapon =
+      part
+      |> EXO.wms_part(:installed_in_weapon)
+      |> clean()
+
+    cond do
+      status != "spare" ->
+        {:error, "Помилка: резервувати можна лише вільну запасну деталь"}
+
+      installed_in_weapon != "" ->
+        {:error, "Помилка: резервувати можна лише невстановлену деталь"}
+
+      true ->
+        :ok
+    end
+  end
+
   def weapon_exists?(weapon_id) do
     target_id = clean(weapon_id)
 
@@ -192,6 +233,39 @@ defmodule WMS.PartRules do
     else
       :ok
     end
+  end
+
+  defp reservation_available?(part_id) do
+    case WMS.PartReservationStorage.get_active_by_part(part_id) do
+      {:error, :not_found} ->
+        true
+
+      {:ok, _reservation_id} ->
+        false
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
+  def list_reservable_by_type(part_type) do
+    wanted_type = clean(part_type)
+
+    :kvs.all(~c"/wms/parts")
+    |> Enum.filter(fn part ->
+      current_type =
+        part
+        |> EXO.wms_part(:part_type)
+        |> clean()
+
+      part_id =
+        part
+        |> EXO.wms_part(:id)
+        |> clean()
+
+      current_type == wanted_type and
+        validate_reservable(part) == :ok and reservation_available?(part_id)
+    end)
   end
 
   def status_title("installed"), do: "Встановлена"

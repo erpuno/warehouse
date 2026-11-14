@@ -46,133 +46,28 @@ defmodule EXO.WMS.Services do
     end)
   end
 
-  def next_service_order_id() do
-    existing_numbers =
-      :kvs.all(~c"/wms/service_orders")
-      |> Enum.map(fn order ->
-        order
-        |> EXO.wms_service_order(:id)
-        |> :nitro.to_binary()
-        |> String.trim()
-      end)
-      |> Enum.filter(fn id ->
-        String.starts_with?(id, "SO-")
-      end)
-      |> Enum.map(fn id ->
-        id
-        |> String.replace("SO-", "")
-        |> String.to_integer()
-      end)
-
-    next_number =
-      case existing_numbers do
-        [] -> 101
-        numbers -> Enum.max(numbers) + 1
-      end
-
-    "SO-" <> Integer.to_string(next_number)
+  def event(:new_order) do
+    :nitro.hide(:ctrl)
+    build_form()
+    :nitro.show(:frms)
   end
 
-  def normalize_id(value) do
-    value
-    |> :nitro.to_binary()
-    |> String.trim()
+  def event({:Close, _}) do
+    :nitro.hide(:frms)
+    :nitro.show(:ctrl)
   end
 
-  def current_time() do
-    DateTime.utc_now()
-    |> DateTime.to_iso8601()
-  end
+  def event({:OpenRepair, id}) do
+    case WMS.ServiceEventRules.get_service_order(id) do
+      {:ok, order} ->
+        render_repair(order)
 
-  def weapon_exists(weapon_id) do
-    wanted_id = normalize_id(weapon_id)
-
-    :kvs.all(~c"/wms/weapons")
-    |> Enum.any?(fn weapon ->
-      current_id =
-        weapon
-        |> EXO.wms_weapon(:id)
-        |> normalize_id()
-
-      current_id == wanted_id
-    end)
-  end
-
-  def update_weapon_status(weapon_id, new_status) do
-    weapon =
-      :kvs.all(~c"/wms/weapons")
-      |> Enum.find(fn weapon ->
-        normalize_id(EXO.wms_weapon(weapon, :id)) == normalize_id(weapon_id)
-      end)
-
-    if weapon != nil do
-      updated_weapon = EXO.wms_weapon(weapon, status: new_status)
-
-      WMS.WeaponRules.update_weapon(updated_weapon)
+      {:error, reason} ->
+        IO.inspect(reason, label: "error opening repair")
     end
   end
 
-  def create_weapon_event_from_service_order(order, new_status) do
-    case new_status do
-      "Repair" ->
-        event =
-          EXO.wms_weapon_event(
-            id: :kvs.seq([], []),
-            weapon: EXO.wms_service_order(order, :weapon),
-            event_type: "REPAIR_STARTED",
-            actor: EXO.wms_service_order(order, :received_by),
-            event_status: "started",
-            from_storage: "",
-            to_storage: "",
-            related_service_order: EXO.wms_service_order(order, :id),
-            related_part: "",
-            created_at: current_time()
-          )
-
-      "Init" ->
-        event =
-          EXO.wms_weapon_event(
-            id: :kvs.seq([], []),
-            weapon: EXO.wms_service_order(order, :weapon),
-            event_type: "SERVICE_ORDER_CREATED",
-            actor: EXO.wms_service_order(order, :received_by),
-            event_status: "created",
-            from_storage: "",
-            to_storage: "",
-            related_service_order: EXO.wms_service_order(order, :id),
-            related_part: "",
-            created_at: current_time()
-          )
-
-        :kvs.append(event, ~c"/wms/weapon_events")
-
-      _ ->
-        :ok
-    end
-  end
-
-  def build_form() do
-    :nitro.clear(:frms)
-
-    :nitro.insert_bottom(
-      :frms,
-      NITRO.panel(id: :service_order_error, body: [])
-    )
-
-    mod = WMS.ServiceOrder.Form
-    form = mod.new(:none, mod.id(), [])
-    :nitro.insert_bottom(:frms, :form.new(form, mod.id(), []))
-  end
-
-  def next_status("Init"), do: "Diagnostic"
-  def next_status("Diagnostic"), do: "Repair"
-  def next_status("Repair"), do: "Testing"
-  def next_status("Testing"), do: "Ready"
-  def next_status("Ready"), do: "Ready"
-  def next_status(_), do: "Init"
-
-  def event({:CreateSO, _form}) do
-    id = next_service_order_id()
+  def event({:CreateSO, command_id, _form}) do
     weapon = :nitro.to_binary(:nitro.q(:weapon_wms_service_order_none))
     reason = :nitro.to_binary(:nitro.q(:reason_wms_service_order_none))
     received_by = :nitro.to_binary(:nitro.q(:received_by_wms_service_order_none))
@@ -182,31 +77,44 @@ defmodule EXO.WMS.Services do
         WMS.UI.show_error(:service_order_error, "Помилка: зброї з таким ID не існує")
 
       weapon != [] and not WMS.WeaponRules.available_for_service?(weapon) ->
-        WMS.UI.show_error(:service_order_error,
+        WMS.UI.show_error(
+          :service_order_error,
           "Помилка: сервісний наряд можна створити тільки для зброї зі статусом 'На озброєнні'"
         )
 
       true ->
-        order =
-          EXO.wms_service_order(
-            id: id,
-            weapon: weapon,
-            reason: reason,
-            received_by: received_by,
-            service_status: "Init",
-            result: ""
-          )
+        case WMS.ServiceOrderCoordinator.create(command_id, %{
+               weapon: weapon,
+               reason: reason,
+               received_by: received_by
+             }) do
+          {:ok, :created, order} ->
+            id = EXO.wms_service_order(order, :id)
 
-        :kvs.append(order, ~c"/wms/service_orders")
-        create_weapon_event_from_service_order(order, "Init")
-        :nitro.insert_bottom(:tableRow, WMS.ServiceOrder.Row.new(id, order, []))
+            create_weapon_event_from_service_order(order, "Init")
+            :nitro.insert_bottom(:tableRow, WMS.ServiceOrder.Row.new(id, order, []))
+            :bpe.start(WMS.BPE.ServiceOrder.def(), [])
 
-        :bpe.start(WMS.BPE.ServiceOrder.def(), [])
+            build_form()
 
-        build_form()
+            :nitro.hide(:frms)
+            :nitro.show(:ctrl)
 
-        :nitro.hide(:frms)
-        :nitro.show(:ctrl)
+            {:ok, :existing, _order} ->
+              event(:init)
+
+            {:pending, business_number} ->
+              WMS.UI.show_error(
+                :service_order_error,
+                "Сервісний наряд #{business_number} ще створюється"
+              )
+
+            {:error, reason} ->
+              WMS.UI.show_error(
+                :service_order_error,
+                "Помилка: не вдалося створити сервісний наряд (#{inspect(reason)})"
+              )
+        end
     end
   end
 
@@ -244,16 +152,285 @@ defmodule EXO.WMS.Services do
     end
   end
 
-  def event(:new_order) do
-    :nitro.hide(:ctrl)
-    build_form()
-    :nitro.show(:frms)
+  def event({:ChoosePart, requirement_id}) do
+    case WMS.PartRequirementRules.get_part_requirement(requirement_id) do
+      {:ok, requirement} ->
+        render_part_choices(requirement)
+
+      {:error, reason} ->
+        IO.inspect(reason, label: "error fetching requirement for ChoosePart")
+    end
   end
 
-  def event({:Close, _}) do
-    :nitro.hide(:frms)
-    :nitro.show(:ctrl)
+  def event({:ReservePart, requirement_id, part_id}) do
+    case WMS.PartReservationCoordinator.reserve(
+           requirement_id,
+           part_id,
+           "TEST_USER"
+         ) do
+      {:ok, _reservation} ->
+        {:ok, requirement} =
+          WMS.PartRequirementRules.get_part_requirement(requirement_id)
+
+        service_order_id =
+          requirement
+          |> EXO.wms_part_requirement(:service_order)
+          |> normalize_id()
+
+        {:ok, order} =
+          WMS.ServiceEventRules.get_service_order(service_order_id)
+
+        render_repair(order)
+
+      {:error, reason} ->
+        IO.inspect(reason, label: "error reserving part")
+    end
   end
 
   def event(_), do: :ok
+
+  defp render_part_choices(requirement) do
+    req_id =
+      requirement
+      |> EXO.wms_part_requirement(:id)
+      |> normalize_id()
+
+    part_type =
+      requirement
+      |> EXO.wms_part_requirement(:part_type)
+      |> normalize_id()
+
+    parts = WMS.PartRules.list_reservable_by_type(part_type)
+
+    parts_body =
+      case parts do
+        [] ->
+          NITRO.panel(body: "Доступних деталей немає")
+
+        items ->
+          Enum.map(items, fn part ->
+            part_id =
+              part
+              |> EXO.wms_part(:id)
+              |> normalize_id()
+
+            NITRO.panel(
+              body: [
+                NITRO.panel(body: "ID: #{part_id}"),
+                NITRO.link(
+                  body: "Зарезервувати",
+                  postback: {:ReservePart, req_id, part_id},
+                  class: [:button, :sgreen]
+                )
+              ]
+            )
+          end)
+      end
+
+    :nitro.clear(:ctrl)
+
+    :nitro.insert_bottom(
+      :ctrl,
+      NITRO.panel(
+        body: [
+          NITRO.panel(body: "Вибір деталі: #{part_type}"),
+          parts_body
+        ]
+      )
+    )
+  end
+
+  def normalize_id(value) do
+    value
+    |> :nitro.to_binary()
+    |> String.trim()
+  end
+
+  def weapon_exists(weapon_id) do
+    wanted_id = normalize_id(weapon_id)
+
+    :kvs.all(~c"/wms/weapons")
+    |> Enum.any?(fn weapon ->
+      current_id =
+        weapon
+        |> EXO.wms_weapon(:id)
+        |> normalize_id()
+
+      current_id == wanted_id
+    end)
+  end
+
+  def update_weapon_status(weapon_id, new_status) do
+    weapon =
+      :kvs.all(~c"/wms/weapons")
+      |> Enum.find(fn weapon ->
+        normalize_id(EXO.wms_weapon(weapon, :id)) == normalize_id(weapon_id)
+      end)
+
+    if weapon != nil do
+      updated_weapon = EXO.wms_weapon(weapon, status: new_status)
+
+      WMS.WeaponRules.update_weapon(updated_weapon)
+    end
+  end
+
+  def create_weapon_event_from_service_order(order, new_status) do
+    weapon =
+      order
+      |> EXO.wms_service_order(:weapon)
+      |> normalize_id()
+
+    order_id =
+      order
+      |> EXO.wms_service_order(:id)
+      |> normalize_id()
+
+    actor =
+      order
+      |> EXO.wms_service_order(:received_by)
+      |> normalize_id()
+
+    case new_status do
+      "Init" ->
+        WMS.WeaponEventRules.create(%{
+          weapon: weapon,
+          event_type: "service_order_created",
+          event_status: "created",
+          actor: actor,
+          source_type: "service_order",
+          source_id: order_id,
+          related_service_order: order_id
+        })
+
+      "Repair" ->
+        WMS.WeaponEventRules.create(%{
+          weapon: weapon,
+          event_type: "service_started",
+          event_status: "started",
+          actor: actor,
+          source_type: "service_order",
+          source_id: order_id,
+          related_service_order: order_id
+        })
+
+      "Ready" ->
+        WMS.WeaponEventRules.create(%{
+          weapon: weapon,
+          event_type: "service_completed",
+          event_status: "completed",
+          actor: actor,
+          source_type: "service_order",
+          source_id: order_id,
+          related_service_order: order_id
+        })
+
+      _ ->
+        :ok
+    end
+  end
+
+  def build_form() do
+    :nitro.clear(:frms)
+
+    :nitro.insert_bottom(
+      :frms,
+      NITRO.panel(id: :service_order_error, body: [])
+    )
+
+    mod = WMS.ServiceOrder.Form
+    form = mod.new(:none, mod.id(), [])
+    :nitro.insert_bottom(:frms, :form.new(form, mod.id(), []))
+  end
+
+  def next_status("Init"), do: "Diagnostic"
+  def next_status("Diagnostic"), do: "Repair"
+  def next_status("Repair"), do: "Testing"
+  def next_status("Testing"), do: "Ready"
+  def next_status("Ready"), do: "Ready"
+  def next_status(_), do: "Init"
+
+  defp render_repair(order) do
+    id =
+      order
+      |> EXO.wms_service_order(:id)
+      |> normalize_id()
+
+    requirements = WMS.PartRequirementRules.list_by_service_order(id)
+
+    requirements_body =
+      case requirements do
+        [] ->
+          NITRO.panel(body: "Потреби в деталях ще немає")
+
+        items ->
+          Enum.map(items, fn {:ok, requirement} ->
+            requirement_id =
+              requirement
+              |> EXO.wms_part_requirement(:id)
+              |> normalize_id()
+
+            part_type =
+              requirement
+              |> EXO.wms_part_requirement(:part_type)
+              |> normalize_id()
+
+            status =
+              requirement
+              |> EXO.wms_part_requirement(:status)
+              |> normalize_id()
+
+            action =
+              case status do
+                "requested" ->
+                  NITRO.link(
+                    body: "Обрати деталь",
+                    postback: {:ChoosePart, requirement_id},
+                    class: [:button, :sgreen]
+                  )
+
+                _ ->
+                  []
+              end
+
+            NITRO.panel(
+              body: [
+                NITRO.panel(body: part_type),
+                NITRO.panel(body: "Статус: #{status}"),
+                NITRO.panel(body: "ID #{requirement_id}"),
+                action
+              ]
+            )
+          end)
+      end
+
+    IO.inspect(requirements, label: "requirements for service order #{id}")
+
+    weapon =
+      order
+      |> EXO.wms_service_order(:weapon)
+      |> normalize_id()
+
+    reason =
+      order
+      |> EXO.wms_service_order(:reason)
+      |> normalize_id()
+
+    :nitro.clear(:tableHead)
+    :nitro.clear(:tableRow)
+    :nitro.clear(:ctrl)
+    :nitro.clear(:frms)
+
+    :nitro.insert_bottom(
+      :ctrl,
+      NITRO.panel(
+        body: [
+          NITRO.panel(body: "Ремонт #{id}"),
+          NITRO.panel(body: "Зброя: #{weapon}"),
+          NITRO.panel(body: "Причина: #{reason}"),
+          NITRO.panel(body: "Необхідні деталі:"),
+          requirements_body
+        ]
+      )
+    )
+  end
 end
